@@ -1,3 +1,4 @@
+// Changed by simple-ide, 2026-12-22: the find, selection and guide colors.
 use crate::input::{
     DiagnosticColors, DiagnosticEntry, DiagnosticSeverity, DiagnosticTag, DisplayMap,
     EditorLineNumberRenderer, FoldRange, InputExtras as _, InputModeKind, OverviewRulerLane,
@@ -2003,7 +2004,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         cx: &mut App,
     ) -> Vec<Path> {
         let state = self.state.read(cx);
-        if !state.has_selection_focus(window, cx) {
+        if !state.has_selection_focus(window, cx) && state.inactive_selection_background.is_none() {
             return vec![];
         }
 
@@ -5247,7 +5248,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     window.paint_path(path, editor_style.border.opacity(0.85));
                 }
                 if let Some(path) = guides.active {
-                    window.paint_path(path, editor_style.muted_foreground.opacity(0.6));
+                    let color = self.state.read(cx).active_indent_guide_color;
+                    window.paint_path(
+                        path,
+                        color.unwrap_or_else(|| editor_style.muted_foreground.opacity(0.6)),
+                    );
                 }
             }
 
@@ -5260,27 +5265,56 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
             }
 
             // Paint selections
-            if window.is_window_active() {
-                let secondary_selection = Hsla {
-                    s: 0.1,
-                    ..editor_style.selection
-                };
-                for (path, is_active) in prepaint.search_match_paths.iter() {
-                    window.paint_path(path.clone(), secondary_selection);
+            let window_active = window.is_window_active();
+            let state = self.state.read(cx);
+            let selection_focused = window_active && state.has_selection_focus(window, cx);
+            let selection_color = if selection_focused {
+                Some(editor_style.selection)
+            } else {
+                state.inactive_selection_background
+            };
+            let match_background = state.search_match_background;
+            let current_match_background = state.current_search_match_background;
+            let mut selections =
+                selection_color.map(|color| (color, std::mem::take(&mut prepaint.selection_paths)));
+            // The current match is selected too: an inactive selection, or one under
+            // a current match with its own color, goes first so the match keeps it.
+            let selections_under_matches = !selection_focused || current_match_background.is_some();
+            if selections_under_matches && let Some((color, paths)) = selections.take() {
+                for path in paths {
+                    window.paint_path(path, color);
+                }
+            }
 
-                    if *is_active {
-                        window.paint_path(path.clone(), editor_style.selection);
+            let secondary_selection = Hsla {
+                s: 0.1,
+                ..editor_style.selection
+            };
+            if window_active {
+                for (path, is_active) in prepaint.search_match_paths.iter() {
+                    match (*is_active, current_match_background) {
+                        (true, Some(color)) => window.paint_path(path.clone(), color),
+                        (true, None) => {
+                            window.paint_path(path.clone(), secondary_selection);
+                            window.paint_path(path.clone(), editor_style.selection);
+                        }
+                        (false, _) => window.paint_path(
+                            path.clone(),
+                            match_background.unwrap_or(secondary_selection),
+                        ),
                     }
                 }
+            }
 
-                for path in prepaint.selection_paths.drain(..) {
-                    window.paint_path(path, editor_style.selection);
+            if let Some((color, paths)) = selections {
+                for path in paths {
+                    window.paint_path(path, color);
                 }
+            }
 
-                // Paint hover highlight
-                if let Some(path) = prepaint.hover_highlight_path.take() {
-                    window.paint_path(path, secondary_selection);
-                }
+            // Paint hover highlight
+            if window_active && let Some(path) = prepaint.hover_highlight_path.take() {
+                window.paint_path(path, secondary_selection);
             }
 
             // Paint document colors

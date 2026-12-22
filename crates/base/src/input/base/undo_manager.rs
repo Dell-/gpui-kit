@@ -1,3 +1,4 @@
+// Changed by simple-ide, 2026-12-22: external edits and the limit of the text undo keeps for them.
 use std::time::Duration;
 use web_time::Instant;
 
@@ -15,6 +16,7 @@ pub(crate) enum EditIntent {
     Backspace,
     DeleteForward,
     Atomic,
+    /// Atomic too, and counted toward the external limit.
     External,
 }
 
@@ -78,6 +80,7 @@ pub(crate) struct UndoManager {
     coalescing_boundary: bool,
     last_changed_at: Option<Instant>,
     group_interval: Option<Duration>,
+    external_limit: Option<usize>,
 }
 
 impl UndoManager {
@@ -93,6 +96,7 @@ impl UndoManager {
             coalescing_boundary: false,
             last_changed_at: None,
             group_interval: None,
+            external_limit: None,
         }
     }
 
@@ -100,7 +104,9 @@ impl UndoManager {
         self.group_interval = Some(interval);
     }
 
-    pub(super) fn set_external_limit(&mut self, _bytes: usize) {}
+    pub(super) fn set_external_limit(&mut self, bytes: usize) {
+        self.external_limit = Some(bytes);
+    }
 
     /// The intent requested for the next recorded change, taken by the edit
     /// that records it.
@@ -275,6 +281,28 @@ impl UndoManager {
             auto_closed_pairs_after: None,
         });
         self.coalescing_boundary = intent == EditIntent::Atomic;
+        if intent == EditIntent::External {
+            self.drop_past_external_limit();
+        }
+    }
+
+    /// Drop the oldest steps, up to and including the newest external one that
+    /// no longer fits the limit. A step only applies to the text the step before
+    /// it left, so nothing older than a dropped step can stay.
+    fn drop_past_external_limit(&mut self) {
+        let Some(limit) = self.external_limit else {
+            return;
+        };
+        let mut kept = 0;
+        let newest_over = self.undo_transactions.iter().rposition(|transaction| {
+            if transaction.intent == EditIntent::External {
+                kept += transaction.text_bytes();
+            }
+            kept > limit
+        });
+        if let Some(newest_over) = newest_over {
+            self.undo_transactions.drain(..=newest_over);
+        }
     }
 
     /// Record the cursors around the transaction being built, or around the
@@ -352,7 +380,7 @@ impl UndoManager {
     }
 
     /// Close every open bracket, committing whatever they collected.
-    fn commit_all_transactions(&mut self) {
+    pub(super) fn commit_all_transactions(&mut self) {
         if self.transaction_depth == 0 {
             return;
         }
@@ -429,6 +457,14 @@ impl UndoManager {
 }
 
 impl UndoTransaction {
+    /// The removed plus the inserted text of every change.
+    fn text_bytes(&self) -> usize {
+        self.changes
+            .iter()
+            .map(|change| change.old_text.len() + change.new_text.len())
+            .sum()
+    }
+
     /// The changes contributed by the most recent batch, which are the ones a
     /// following batch has to be adjacent to.
     fn trailing_batch(&self) -> &[Change] {

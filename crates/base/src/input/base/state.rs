@@ -2,6 +2,7 @@
 //!
 //! Based on the `Input` example from the `gpui` crate.
 //! https://github.com/zed-industries/zed/blob/main/crates/gpui/examples/input.rs
+// Changed by simple-ide, 2026-12-22: the find, selection and guide colors, and undo of external edits.
 use gpui::TextAlign;
 use gpui::{
     Action, App, AppContext, Bounds, ClipboardItem, Context, Edges, Entity, EntityInputHandler,
@@ -612,6 +613,10 @@ pub struct InputBaseState<M: InputModeKind> {
     projected_editor_style: InputEditorStyle,
     pub(super) fold_placeholder_renderer: Option<FoldPlaceholderRenderer>,
     pub(super) fold_background: Option<Hsla>,
+    pub(super) search_match_background: Option<Hsla>,
+    pub(super) current_search_match_background: Option<Hsla>,
+    pub(super) inactive_selection_background: Option<Hsla>,
+    pub(super) active_indent_guide_color: Option<Hsla>,
     pub(super) accessibility: Option<InputAccessibility>,
     /// The multi-line text runs of the last frame, reused while their lines are unchanged.
     pub(super) a11y_text_cache: Option<super::a11y_text::A11yTextCache>,
@@ -1176,6 +1181,10 @@ impl<M: InputModeKind> InputBaseState<M> {
             projected_editor_style: InputEditorStyle::default(),
             fold_placeholder_renderer: None,
             fold_background: None,
+            search_match_background: None,
+            current_search_match_background: None,
+            inactive_selection_background: None,
+            active_indent_guide_color: None,
             accessibility: None,
             a11y_text_cache: None,
             scrollbar_renderer: None,
@@ -1228,6 +1237,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         self
     }
 
+    /// Set the most text, removed plus inserted bytes, that undo keeps for the edits
+    /// made with [`Self::replace_external`]; the oldest are forgotten first.
     pub fn external_undo_limit(mut self, bytes: usize) -> Self {
         self.undo_manager.set_external_limit(bytes);
         self
@@ -1330,23 +1341,40 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
-    pub fn set_search_match_background(&mut self, _color: Option<Hsla>, _: &mut Context<Self>) {}
+    /// Fills the search matches other than the current one, as VS Code's
+    /// `editor.findMatchHighlightBackground`.
+    pub fn set_search_match_background(&mut self, color: Option<Hsla>, cx: &mut Context<Self>) {
+        self.search_match_background = color;
+        cx.notify();
+    }
 
+    /// Fills the current search match, as VS Code's `editor.findMatchBackground`.
     pub fn set_current_search_match_background(
         &mut self,
-        _color: Option<Hsla>,
-        _: &mut Context<Self>,
+        color: Option<Hsla>,
+        cx: &mut Context<Self>,
     ) {
+        self.current_search_match_background = color;
+        cx.notify();
     }
 
+    /// Fills the selection while the editor or its window is without the focus,
+    /// as VS Code's `editor.inactiveSelectionBackground`. Unset, it is not drawn.
     pub fn set_inactive_selection_background(
         &mut self,
-        _color: Option<Hsla>,
-        _: &mut Context<Self>,
+        color: Option<Hsla>,
+        cx: &mut Context<Self>,
     ) {
+        self.inactive_selection_background = color;
+        cx.notify();
     }
 
-    pub fn set_active_indent_guide_color(&mut self, _color: Option<Hsla>, _: &mut Context<Self>) {}
+    /// Draws the active indent guide, as VS Code's
+    /// `editorIndentGuide.activeBackground1`.
+    pub fn set_active_indent_guide_color(&mut self, color: Option<Hsla>, cx: &mut Context<Self>) {
+        self.active_indent_guide_color = color;
+        cx.notify();
+    }
 
     /// Project semantics onto the editor, never onto a second focus owner.
     pub fn set_accessibility(&mut self, accessibility: InputAccessibility) {
@@ -1559,22 +1587,35 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text: SharedString = text.into();
+        self.replace_selection(EditIntent::Atomic, text.into(), window, cx);
+    }
+
+    fn replace_selection(
+        &mut self,
+        intent: EditIntent,
+        text: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.with_edits_allowed(|this| {
-            this.undo_manager.set_pending_intent(EditIntent::Atomic);
+            this.undo_manager.set_pending_intent(intent);
             this.replace_text_in_range_silent(None, &text, window, cx);
             let end = this.active_selection().end;
             this.set_cursor_to(end);
         });
     }
 
+    /// [`Self::replace`] for a change made by another program: one undo step of its
+    /// own, counted toward [`Self::external_undo_limit`].
     pub fn replace_external(
         &mut self,
         text: impl Into<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.replace(text, window, cx);
+        // An open undo group or composition would take the step in as typing.
+        self.undo_manager.commit_all_transactions();
+        self.replace_selection(EditIntent::External, text.into(), window, cx);
     }
 
     fn replace_text(
