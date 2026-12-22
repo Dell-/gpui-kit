@@ -15,6 +15,7 @@ pub(crate) enum EditIntent {
     Backspace,
     DeleteForward,
     Atomic,
+    External,
 }
 
 #[derive(Debug)]
@@ -98,6 +99,8 @@ impl UndoManager {
     pub(super) fn set_group_interval(&mut self, interval: Duration) {
         self.group_interval = Some(interval);
     }
+
+    pub(super) fn set_external_limit(&mut self, _bytes: usize) {}
 
     /// The intent requested for the next recorded change, taken by the edit
     /// that records it.
@@ -508,7 +511,7 @@ fn is_adjacent(intent: EditIntent, previous: &Change, current: &Change) -> bool 
                 && current.new_text.is_empty()
                 && current.old_range.start == previous.old_range.start
         }
-        EditIntent::Atomic => false,
+        EditIntent::Atomic | EditIntent::External => false,
     }
 }
 
@@ -671,5 +674,92 @@ mod tests {
             [typing_change(0, &"a".repeat(MAX_CHANGES_PER_TRANSACTION))]
         );
         assert!(manager.undo().is_none());
+    }
+
+    /// `E` is an external step, `T` typing (or a paste), both inserting `n` bytes.
+    #[derive(Clone, Copy)]
+    enum Step {
+        E(usize),
+        T(usize),
+    }
+
+    #[test]
+    fn external_limit_drops_the_oldest_external_steps_and_what_is_older() {
+        use Step::{E, T};
+        // limit, pushed steps, indices of the steps undo still reaches (newest first).
+        let cases: [(&str, Option<usize>, &[Step], &[usize]); 9] = [
+            ("under", Some(10), &[E(4), E(5)], &[1, 0]),
+            ("exactly at", Some(10), &[E(4), E(6)], &[1, 0]),
+            ("over", Some(10), &[E(4), E(6), E(1)], &[2, 1]),
+            (
+                "older typing goes too",
+                Some(10),
+                &[T(1), E(6), T(1), E(5)],
+                &[3, 2],
+            ),
+            (
+                "newer typing stays",
+                Some(10),
+                &[E(6), E(5), T(1), T(1)],
+                &[3, 2, 1],
+            ),
+            (
+                "a paste is never dropped",
+                Some(10),
+                &[E(5), T(50)],
+                &[1, 0],
+            ),
+            ("one step over empties", Some(10), &[T(1), E(5), E(11)], &[]),
+            (
+                "typing after it stays",
+                Some(10),
+                &[T(1), E(11), T(1)],
+                &[2],
+            ),
+            ("no limit", None, &[E(100), E(100)], &[1, 0]),
+        ];
+        for (name, limit, steps, kept) in cases {
+            let mut manager = UndoManager::new();
+            if let Some(limit) = limit {
+                manager.set_external_limit(limit);
+            }
+            let mut pushed = Vec::new();
+            for (index, step) in steps.iter().enumerate() {
+                let (len, intent) = match *step {
+                    E(len) => (len, EditIntent::External),
+                    // Atomic keeps the typing of the table from merging.
+                    T(len) => (len, EditIntent::Atomic),
+                };
+                let change = typing_change(index * 1000, &"a".repeat(len));
+                pushed.push(change.clone());
+                manager.record_transaction(change, intent);
+            }
+
+            for &index in kept {
+                let changes = manager.undo().map(|replay| replay.changes);
+                assert_eq!(changes, Some(vec![pushed[index].clone()]), "{name}");
+            }
+            assert!(manager.undo().is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn external_limit_counts_removed_and_inserted_text_of_every_change() {
+        let mut manager = UndoManager::new();
+        manager.set_external_limit(10);
+        manager.record_transaction(
+            Change::new(0..6, "aaaaaa", 0..5, "bbbbb"),
+            EditIntent::External,
+        );
+        assert!(
+            manager.undo().is_none(),
+            "6 removed + 5 inserted is over 10"
+        );
+
+        manager.begin_transaction_with(EditIntent::External);
+        manager.record_transaction(typing_change(20, "aaaaaa"), EditIntent::External);
+        manager.record_transaction(typing_change(0, "aaaaaa"), EditIntent::External);
+        manager.commit_transaction();
+        assert!(manager.undo().is_none(), "one batch of 6 + 6 is over 10");
     }
 }

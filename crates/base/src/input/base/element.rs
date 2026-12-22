@@ -8016,6 +8016,170 @@ mod tests {
         });
     }
 
+    /// Every filled or stroked path of the last frame, left to right and, where they
+    /// lie on each other, in paint order: its colour and left edge.
+    fn painted_paths(window: &Window) -> Vec<(Hsla, f32)> {
+        let mut paints = Vec::new();
+        let (mut curves, mut tiles) = (Vec::new(), Vec::new());
+        for path in &window.rendered_scene().paths {
+            path.append_to(&mut paints, &mut curves, &mut tiles);
+        }
+        let mut painted: Vec<(Hsla, f32)> = paints
+            .iter()
+            .map(|paint| (paint.color.as_solid().unwrap(), paint.bounds.origin.x.0))
+            .collect();
+        painted.sort_by(|a, b| a.1.total_cmp(&b.1));
+        painted
+    }
+
+    fn colors_of(paths: &[(Hsla, f32)]) -> Vec<Hsla> {
+        paths.iter().map(|&(color, _)| color).collect()
+    }
+
+    fn redraw(window: &mut Window, cx: &mut App) -> Vec<(Hsla, f32)> {
+        window.draw(cx).clear(cx);
+        painted_paths(window)
+    }
+
+    #[gpui::test]
+    fn the_find_and_guide_colors_are_painted_as_given(cx: &mut TestAppContext) {
+        let (editor, window) = decoration_editor(cx, "foo foo foo", false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_search_query("foo", true, cx);
+            });
+            let official = redraw(window, cx);
+            let selection = editor.read(cx).editor_style.selection;
+            let secondary = Hsla {
+                s: 0.1,
+                ..selection
+            };
+            // The first match is the current one: two fills, as officially.
+            assert_eq!(
+                colors_of(&official),
+                [secondary, selection, secondary, secondary]
+            );
+
+            editor.update(cx, |state, cx| {
+                state.set_search_match_background(Some(gpui::red()), cx);
+                state.set_current_search_match_background(Some(gpui::blue()), cx);
+            });
+            let painted = redraw(window, cx);
+            assert_eq!(
+                colors_of(&painted),
+                [gpui::blue(), gpui::red(), gpui::red()]
+            );
+            assert!(painted[0].1 < painted[1].1);
+
+            // The navigation selects the current match, which keeps its colour.
+            editor.update(cx, |state, cx| state.set_selected_range(0..3, cx));
+            let painted = redraw(window, cx);
+            assert_eq!(
+                colors_of(&painted),
+                [selection, gpui::blue(), gpui::red(), gpui::red()]
+            );
+
+            editor.update(cx, |state, cx| {
+                state.set_search_match_background(None, cx);
+                state.set_current_search_match_background(None, cx);
+                state.set_selected_range(0..0, cx);
+            });
+            assert_eq!(redraw(window, cx), official);
+        });
+    }
+
+    #[gpui::test]
+    fn the_active_indent_guide_color_is_painted_as_given(cx: &mut TestAppContext) {
+        let (editor, window) = decoration_editor(cx, "a\n  b\n  c\nd", false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| state.set_selected_range(4..4, cx));
+            let official = redraw(window, cx);
+            let style = editor.read(cx).editor_style.clone();
+            assert_eq!(colors_of(&official), [style.muted_foreground.opacity(0.6)]);
+
+            editor.update(cx, |state, cx| {
+                state.set_active_indent_guide_color(Some(gpui::yellow()), cx);
+            });
+            assert_eq!(colors_of(&redraw(window, cx)), [gpui::yellow()]);
+
+            editor.update(cx, |state, cx| {
+                state.set_active_indent_guide_color(None, cx)
+            });
+            assert_eq!(redraw(window, cx), official);
+        });
+    }
+
+    #[gpui::test]
+    fn the_inactive_selection_color_is_painted_without_focus_or_active_window(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, window) = decoration_editor(cx, "foo foo", false);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let (menu_focus, other_focus) = cx.update(|_, cx| (cx.focus_handle(), cx.focus_handle()));
+        cx.update(|window, cx| {
+            editor.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_selected_range(0..3, cx);
+                state.set_selection_focus(Some(menu_focus.clone()), cx);
+            });
+            let selection = {
+                redraw(window, cx);
+                editor.read(cx).editor_style.selection
+            };
+            other_focus.focus(window, cx);
+            redraw(window, cx);
+            assert!(redraw(window, cx).is_empty(), "unset: nothing");
+
+            editor.update(cx, |state, cx| {
+                state.set_inactive_selection_background(Some(gpui::green()), cx);
+            });
+            assert_eq!(colors_of(&redraw(window, cx)), [gpui::green()]);
+
+            menu_focus.focus(window, cx);
+            redraw(window, cx);
+            assert_eq!(colors_of(&redraw(window, cx)), [selection]);
+
+            editor.update(cx, |state, cx| state.focus(window, cx));
+            redraw(window, cx);
+            assert_eq!(colors_of(&redraw(window, cx)), [selection]);
+
+            // The find field has the focus: the selected current match stays visible,
+            // painted over the selection.
+            editor.update(cx, |state, cx| {
+                state.set_search_query("foo", true, cx);
+                state.set_current_search_match_background(Some(gpui::blue()), cx);
+                state.set_search_match_background(Some(gpui::red()), cx);
+            });
+            other_focus.focus(window, cx);
+            redraw(window, cx);
+            assert_eq!(
+                colors_of(&redraw(window, cx)),
+                [gpui::green(), gpui::blue(), gpui::red()]
+            );
+            editor.update(cx, |state, cx| {
+                state.close_search(cx);
+                state.focus(window, cx);
+            });
+        });
+
+        cx.deactivate_window();
+        cx.update(|window, cx| {
+            assert!(!window.is_window_active());
+            assert_eq!(colors_of(&redraw(window, cx)), [gpui::green()]);
+            editor.update(cx, |state, cx| {
+                state.set_inactive_selection_background(None, cx);
+            });
+            assert!(redraw(window, cx).is_empty());
+        });
+    }
+
     #[derive(Clone, Default)]
     struct ActiveLineNumbers(Rc<std::cell::RefCell<Vec<usize>>>);
 

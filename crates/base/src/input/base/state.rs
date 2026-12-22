@@ -1228,6 +1228,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         self
     }
 
+    pub fn external_undo_limit(mut self, bytes: usize) -> Self {
+        self.undo_manager.set_external_limit(bytes);
+        self
+    }
+
     /// Start an undo group: edits made until the matching [`end_undo_group`], typing and
     /// IME commits included, undo and redo as one step.
     ///
@@ -1324,6 +1329,24 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.fold_background = color;
         cx.notify();
     }
+
+    pub fn set_search_match_background(&mut self, _color: Option<Hsla>, _: &mut Context<Self>) {}
+
+    pub fn set_current_search_match_background(
+        &mut self,
+        _color: Option<Hsla>,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    pub fn set_inactive_selection_background(
+        &mut self,
+        _color: Option<Hsla>,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    pub fn set_active_indent_guide_color(&mut self, _color: Option<Hsla>, _: &mut Context<Self>) {}
 
     /// Project semantics onto the editor, never onto a second focus owner.
     pub fn set_accessibility(&mut self, accessibility: InputAccessibility) {
@@ -1543,6 +1566,15 @@ impl<M: InputModeKind> InputBaseState<M> {
             let end = this.active_selection().end;
             this.set_cursor_to(end);
         });
+    }
+
+    pub fn replace_external(
+        &mut self,
+        text: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace(text, window, cx);
     }
 
     fn replace_text(
@@ -3869,7 +3901,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         match intent {
             EditIntent::Backspace => selection.place_at(range.end, None),
             EditIntent::DeleteForward => selection.place_at(range.start, None),
-            EditIntent::Typing | EditIntent::Atomic => {}
+            EditIntent::Typing | EditIntent::Atomic | EditIntent::External => {}
         }
         selection
     }
@@ -16473,6 +16505,131 @@ mod tests {
             !handle.is_open(),
             "first Escape on an empty input should close the dialog"
         );
+    }
+
+    /// The next number of a fixed-seed xorshift generator, below `bound`.
+    fn pick(seed: &mut u64, bound: usize) -> usize {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        (*seed % bound as u64) as usize
+    }
+
+    #[gpui::test]
+    fn test_external_limit_undoes_to_the_newest_forgotten_step(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        const LIMIT: usize = 40;
+        for first_seed in [1u64, 7, 42, 1009] {
+            let (state, cx) = cx.add_window_view(|window, cx| {
+                EditorState::new(window, cx)
+                    .external_undo_limit(LIMIT)
+                    .default_value("start")
+            });
+            cx.update(|window, cx| {
+                state.update(cx, |state, cx| {
+                    let mut seed = first_seed;
+                    // texts[i] is the text after step i; external[i] its counted bytes.
+                    let mut texts = vec![state.value().to_string()];
+                    let mut external = vec![0];
+                    for _ in 0..60 {
+                        let len = state.value().len();
+                        let start = pick(&mut seed, len + 1);
+                        let end = start + pick(&mut seed, (len - start).min(8) + 1);
+                        state.undo_manager.break_transaction_coalescing();
+                        let mut counted = 0;
+                        match pick(&mut seed, 3) {
+                            0 => {
+                                state.set_selected_range(start..start, cx);
+                                state.replace_text_in_range(None, "x", window, cx);
+                            }
+                            1 => {
+                                state.set_selected_range(start..end, cx);
+                                state.replace("", window, cx);
+                            }
+                            _ => {
+                                let digit = pick(&mut seed, 10).to_string();
+                                let text = digit.repeat(pick(&mut seed, 16));
+                                state.set_selected_range(start..end, cx);
+                                counted = end - start + text.len();
+                                state.replace_external(text, window, cx);
+                            }
+                        }
+                        let now = state.value().to_string();
+                        if texts.last() != Some(&now) {
+                            texts.push(now);
+                            external.push(counted);
+                        }
+                    }
+
+                    let mut kept = 0;
+                    let floor = (1..texts.len())
+                        .rev()
+                        .find(|&step| {
+                            kept += external[step];
+                            kept > LIMIT
+                        })
+                        .unwrap_or(0);
+                    assert!(floor > 0, "seed {first_seed} forgets nothing");
+
+                    for step in (floor..texts.len() - 1).rev() {
+                        state.undo(&Undo, window, cx);
+                        assert_eq!(state.value(), texts[step], "seed {first_seed} undo {step}");
+                    }
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(
+                        state.value(),
+                        texts[floor],
+                        "seed {first_seed} past the limit"
+                    );
+                    for step in floor + 1..texts.len() {
+                        state.redo(&Redo, window, cx);
+                        assert_eq!(state.value(), texts[step], "seed {first_seed} redo {step}");
+                    }
+                });
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn test_replace_external_is_a_counted_step_of_its_own(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (state, cx) =
+            cx.add_window_view(|window, cx| EditorState::new(window, cx).external_undo_limit(10));
+        cx.update(|window, cx| {
+            state.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "a", window, cx);
+                state.replace_external("b", window, cx);
+                state.replace_external("c", window, cx);
+                state.replace_text_in_range(None, "d", window, cx);
+                assert_eq!(state.value(), "abcd");
+                for text in ["abc", "ab", "a", ""] {
+                    state.undo(&Undo, window, cx);
+                    assert_eq!(state.value(), text);
+                }
+
+                // An undo group left open does not take the external step in.
+                state.begin_undo_group();
+                state.replace_text_in_range(None, "e", window, cx);
+                state.replace_external("f", window, cx);
+                state.end_undo_group();
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "e");
+
+                // Two cursors: each of them is replaced, and the batch counts both.
+                state.set_value("one two", window, cx);
+                state.set_selections(vec![(0..3, false), (4..7, false)], cx);
+                state.replace_external("x", window, cx);
+                assert_eq!(state.value(), "x x");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "one two", "8 bytes are within the limit");
+
+                state.set_value("one two", window, cx);
+                state.set_selections(vec![(0..3, false), (4..7, false)], cx);
+                state.replace_external("yyy", window, cx);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "yyy yyy", "12 bytes are over the limit");
+            });
+        });
     }
 }
 
